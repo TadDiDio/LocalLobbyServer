@@ -71,9 +71,10 @@ public class Lobby
             Owner = Owner.Copy(),
             Capacity = Capacity,
             LobbyType = LobbyType,
-            Members = Members,
-            LobbyData = Metadata,
-            MemberData = MemberData,
+            // Copies, so the snapshot can't change (or be torn) after it was taken.
+            Members = [.. _members.Select(m => m.Copy())],
+            LobbyData = new Dictionary<string, string>(_metadata),
+            MemberData = _memberData.ToDictionary(kvp => kvp.Key, kvp => new Dictionary<string, string>(kvp.Value)),
         };
     }
 

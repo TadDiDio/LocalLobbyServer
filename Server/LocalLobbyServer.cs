@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -9,26 +10,29 @@ using System.Threading.Tasks;
 
 namespace LobbyService.LocalServer;
 
-
+/// <summary>
+/// TCP transport. Every callback (connect, message, disconnect) is raised while holding <see cref="SyncRoot"/>,
+/// so the lobby logic above it runs strictly one operation at a time and in a single global order.
+/// </summary>
 public class LocalLobbyServer : IDisposable
 {
     public event Action<TcpClientMessage> OnTcpClientMessage;
     public event Action<Guid> OnTcpClientConnect;
     public event Action<Guid> OnTcpClientDisconnect;
 
+    /// <summary>
+    /// Global lock that serializes all lobby state changes and outgoing messages.
+    /// </summary>
+    public readonly object SyncRoot = new();
+
     private TcpListener _listener;
-    private Dictionary<Guid, TcpClient> _clients;
-    private Dictionary<Guid, MessageReader> _readers;
-    private Dictionary<Guid, MessageWriter> _writers;
-    private Dictionary<Guid, CallbackHandle> _handles;
+    private readonly Dictionary<Guid, TcpClient> _clients = [];
+    private readonly Dictionary<Guid, MessageReader> _readers = [];
+    private readonly Dictionary<Guid, MessageWriter> _writers = [];
+    private readonly Dictionary<Guid, CallbackHandle> _handles = [];
 
     public async Task RunAsync(int port, CancellationToken token)
     {
-        _clients = [];
-        _readers = [];
-        _writers = [];
-        _handles = [];
-
         _listener = new TcpListener(IPAddress.Any, port);
         _listener.Start();
 
@@ -52,20 +56,52 @@ public class LocalLobbyServer : IDisposable
 
     public void SendMessage(Guid targetId, Message message)
     {
-        if (!_writers.ContainsKey(targetId))
+        lock (SyncRoot)
         {
-            Console.WriteLine($"Could not find a writer for client {targetId}!");
-            return;
-        }
+            if (!_writers.TryGetValue(targetId, out var writer))
+            {
+                Console.WriteLine($"Could not find a writer for client {targetId}!");
+                return;
+            }
 
-        _writers[targetId].Send(message);
+            writer.Send(message);
+        }
     }
 
     public void Broadcast(List<Guid> receivers, Message message)
     {
-        foreach (var receiver in receivers)
+        lock (SyncRoot)
         {
-            SendMessage(receiver, message);
+            foreach (var receiver in receivers)
+            {
+                SendMessage(receiver, message);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Forcibly closes a client's connection and raises <see cref="OnTcpClientDisconnect"/>.
+    /// </summary>
+    public void Disconnect(Guid clientId)
+    {
+        HandleTcpDisconnect(clientId);
+    }
+
+    private static void ConfigureKeepAlive(TcpClient client)
+    {
+        // Detect peers that vanish without a FIN/RST (e.g. a hung or suspended process, or a dropped
+        // connection) so they are unregistered instead of lingering in the friends list forever.
+        try
+        {
+            var socket = client.Client;
+            socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 5);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 1);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine($"Could not configure TCP keepalive: {e.Message}");
         }
     }
 
@@ -73,79 +109,117 @@ public class LocalLobbyServer : IDisposable
     {
         if (client == null) return;
 
-        Guid clientId = Guid.NewGuid();
+        ConfigureKeepAlive(client);
 
-        if (_clients.ContainsKey(clientId))
+        lock (SyncRoot)
         {
-            Console.WriteLine("Attempted to add a client that was already recorded");
-            return;
+            Guid clientId = Guid.NewGuid();
+
+            _clients[clientId] = client;
+
+            var stream = client.GetStream();
+
+            var handle = new CallbackHandle
+            {
+                OnMessage = msg => HandleMessage(clientId, msg),
+                OnDisconnect = () => HandleTcpDisconnect(clientId)
+            };
+            _handles[clientId] = handle;
+
+            var writer = new MessageWriter(new StreamWriter(stream, Encoding.UTF8) { AutoFlush = true });
+            writer.OnDisconnected += handle.OnDisconnect;
+            _writers[clientId] = writer;
+
+            // Register with the lobby layer before the reader starts so no message can arrive for an unknown client.
+            OnTcpClientConnect?.Invoke(clientId);
+
+            // Subscribe before starting the read loop so no message or disconnect can be missed.
+            var reader = new MessageReader(new StreamReader(stream, Encoding.UTF8), autoStart: false);
+            _readers[clientId] = reader;
+            reader.OnMessage += handle.OnMessage;
+            reader.OnDisconnected += handle.OnDisconnect;
+            reader.Start();
         }
-
-        _clients[clientId] = client;
-
-        var stream = client.GetStream();
-
-        _readers[clientId] = new MessageReader(new StreamReader(stream, Encoding.UTF8));
-        _writers[clientId] = new MessageWriter(new StreamWriter(stream, Encoding.UTF8) { AutoFlush = true });
-
-        var handle = new CallbackHandle
-        {
-            OnMessage = msg => HandleMessage(clientId, msg),
-            OnDisconnect = () => HandleTcpDisconnect(clientId)
-        };
-
-        _handles[clientId] = handle;
-        _readers[clientId].OnMessage += handle.OnMessage;
-        _readers[clientId].OnDisconnected += handle.OnDisconnect;
-
-        OnTcpClientConnect?.Invoke(clientId);
     }
 
     private void HandleMessage(Guid clientId, Message message)
     {
-        OnTcpClientMessage?.Invoke(new TcpClientMessage { ClientId = clientId, Message = message });
+        lock (SyncRoot)
+        {
+            if (!_clients.ContainsKey(clientId)) return;
+
+            try
+            {
+                OnTcpClientMessage?.Invoke(new TcpClientMessage { ClientId = clientId, Message = message });
+            }
+            catch (Exception e)
+            {
+                // Never let a handler exception escape into the read loop: that would stop reading
+                // without ever unregistering the client.
+                Console.WriteLine($"Error handling message {message?.Type} from {clientId}: {e}");
+            }
+        }
     }
 
     private void HandleTcpDisconnect(Guid clientId)
     {
-        RemoveTcpClient(clientId);
-        OnTcpClientDisconnect?.Invoke(clientId);
+        lock (SyncRoot)
+        {
+            if (!_clients.ContainsKey(clientId)) return;
+
+            RemoveTcpClient(clientId);
+
+            try
+            {
+                OnTcpClientDisconnect?.Invoke(clientId);
+            }
+            catch (Exception e)
+            {
+                Console.WriteLine($"Error handling disconnect of {clientId}: {e}");
+            }
+        }
     }
 
     private void RemoveTcpClient(Guid id)
     {
-        if (_writers.ContainsKey(id))
+        _handles.TryGetValue(id, out var handle);
+        _handles.Remove(id);
+
+        if (_writers.Remove(id, out var writer))
         {
-            _writers[id]?.Dispose();
-            _writers.Remove(id);
+            if (handle != null) writer.OnDisconnected -= handle.OnDisconnect;
+            writer.Dispose();
         }
 
-        if (_handles.ContainsKey(id))
+        if (_readers.Remove(id, out var reader))
         {
-            if (_readers.ContainsKey(id))
+            if (handle != null)
             {
-                _readers[id].OnMessage -= _handles[id].OnMessage;
-                _readers[id].OnDisconnected -= _handles[id].OnDisconnect;
+                reader.OnMessage -= handle.OnMessage;
+                reader.OnDisconnected -= handle.OnDisconnect;
             }
-
-            _handles.Remove(id);
+            reader.Dispose();
         }
 
-        if (_readers.ContainsKey(id))
+        if (_clients.Remove(id, out var client))
         {
-            _readers[id]?.Dispose();
-            _readers.Remove(id);
+            try
+            {
+                client.Close();
+                client.Dispose();
+            }
+            catch (Exception e)
+            {
+                Console.WriteLine($"Error closing client {id}: {e.Message}");
+            }
         }
-
-        var client = _clients[id];
-
-        _clients.Remove(id);
-        client?.Close();
-        client?.Dispose();
     }
-    
+
     public void Dispose()
     {
-        foreach (var clientId in _clients.Keys) RemoveTcpClient(clientId);
+        lock (SyncRoot)
+        {
+            foreach (var clientId in _clients.Keys.ToList()) RemoveTcpClient(clientId);
+        }
     }
 }

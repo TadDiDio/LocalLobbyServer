@@ -4,6 +4,10 @@ using System.Linq;
 
 namespace LobbyService.LocalServer;
 
+/// <remarks>
+/// Not thread safe on its own. Every call is made while holding <see cref="LocalLobbyServer.SyncRoot"/>, which
+/// gives joins, leaves and closes a single global order.
+/// </remarks>
 public class LobbyManager
 {
     public readonly LobbyBrowser Browser;
@@ -70,6 +74,7 @@ public class LobbyManager
     {
         if (!ValidId(request.LobbyId, out var id)) return null;
         if (!_lobbies.TryGetValue(id, out var lobby)) return null;
+        if (lobby.Members.Contains(sender)) return lobby;
         if (lobby.Members.Count >= lobby.Capacity) return null;
 
         if (_memberToLobby.TryGetValue(sender, out var oldLobbyId))
@@ -86,6 +91,9 @@ public class LobbyManager
     public void LeaveLobby(LeaveLobbyRequest request, LocalLobbyMember sender)
     {
         if (!ValidId(request.LobbyId, out var lobbyId)) return;
+        if (!_lobbies.TryGetValue(lobbyId, out var lobby)) return;
+        if (!lobby.Members.Contains(sender)) return;
+
         InternalRemove(lobbyId, sender, 0);
     }
 
@@ -93,6 +101,17 @@ public class LobbyManager
     {
         if (!ValidId(request.LobbyId, out var lobbyId)) return;
         if (!_lobbies.TryGetValue(lobbyId, out var lobby)) return;
+        if (!lobby.Members.Contains(sender)) return;
+
+        // Ownership may have moved before this request was processed. A non-owner asking to close
+        // still wants out, so treat it as a leave rather than leaving them stranded in the lobby.
+        if (lobby.Owner != sender)
+        {
+            InternalRemove(lobbyId, sender, 0);
+            return;
+        }
+
+        Console.WriteLine($"{sender} closed lobby {lobbyId}");
 
         for (int i = lobby.Members.Count - 1; i >= 0; i--)
         {
@@ -321,6 +340,7 @@ public class LobbyManager
         if (newOwner == null)
         {
             Console.WriteLine($"Could not make {newOwnerId} the owner because they are not in the lobby.");
+            return;
         }
 
         if (!lobby.SetOwner(newOwner))

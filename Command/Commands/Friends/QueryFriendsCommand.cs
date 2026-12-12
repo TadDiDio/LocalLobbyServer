@@ -8,7 +8,11 @@ public class QueryFriendsCommand : BaseCommand<QueryFriendsRequest>
     {
         return Message.CreateResponse(new QueryFriendsResponse
         {
-            Friends = [.. ctx.LobbyManager.ConnectedMembers.Where(m => m != ctx.Sender)]
+            // Built from the live connection set: distinct users, never the requester.
+            Friends = [.. ctx.LobbyManager.ConnectedMembers
+                .Where(m => m != ctx.Sender)
+                .GroupBy(m => m.Id)
+                .Select(g => g.First().Copy())]
         }, ctx.RequestId);
     }
 }
